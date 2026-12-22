@@ -26,11 +26,11 @@ dialog p{margin:0 0 12px}
 <div id="bar"><span id="status" role="status">Connecting…</span><button id="toggle">Share my location</button></div>
 
 <dialog id="ask" aria-labelledby="t">
-  <h1 id="t">Show your live location to everyone?</h1>
+  <h1 id="t">Put your location on the public map, forever?</h1>
   <p id="why" role="alert"></p>
-  <p>If you accept, your <b>exact position</b> appears on this map and updates while the page is open. <b>Anyone on the internet can see it</b>, and could record it. No name is attached.</p>
-  <p>You can stop at any time. If you accept, sharing starts again on your next visit until you stop it. If you decline, you can still look at the map.</p>
-  <p><small>Positions are sent through a public message service (HiveMQ).</small></p>
+  <p>If you accept, your <b>exact position</b> appears live on this map while the page is open, and <b>every place you go with it open stays marked forever</b> (to about 10 metres). <b>Anyone on the internet can see this</b>, including your home if you are there. No name is attached.</p>
+  <p>You can stop at any time, but places already marked stay. If you accept, sharing starts again on your next visit until you stop it. If you decline, you can still look at the map.</p>
+  <p><small>Positions are sent through a public message service (HiveMQ), and visited places are saved in a public GitHub repository.</small></p>
   <div class="row"><button id="no">Decline</button><button id="yes" class="go">Accept</button></div>
 </dialog>
 
@@ -41,6 +41,7 @@ dialog p{margin:0 0 12px}
 // Move to an own backend if reliability or trust matters.
 const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
 const ROOM = 'live-map-7c1e5b0a4f/';
+const SAVED = 'https://raw.githubusercontent.com/liusbl/live-map/main/places.txt';  // written by save.mjs
 const BEAT = 10_000;    // re-send interval, so newcomers see everyone
 const EXPIRE = 90_000;  // browsers slow background tabs to about one timer a minute
 const MAX_PEOPLE = 2000;
@@ -48,6 +49,7 @@ const MAX_PEOPLE = 2000;
 const $ = id => document.getElementById(id);
 const me = crypto.randomUUID();  // new on every load, so visits cannot be linked
 const people = new Map();        // id -> {dot, seen}
+const places = new Set();        // "lat,lng" of every place ever visited
 let watch = null, pos = null, problem = '';
 
 const map = L.map('map', {worldCopyJump: true}).setView([30, 10], 2);
@@ -56,14 +58,21 @@ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 }).addTo(map);
 
+map.createPane('visited').style.zIndex = 350;  // under the live dots
+const canvas = L.canvas({pane: 'visited'});    // canvas copes with many thousands of dots
+
 const client = mqtt.connect(BROKER, {
   queueQoSZero: false,
   will: {topic: ROOM + me, payload: '', qos: 0, retain: false}  // removes our dot if we vanish
 });
-client.on('connect', () => { client.subscribe(ROOM + '+'); send(); render(); });
+client.on('connect', () => { client.subscribe([ROOM + '+', ROOM + 'place/+']); send(); render(); });
 client.on('close', render);
 client.on('message', (topic, payload) => {
   const id = topic.slice(ROOM.length);
+  if (id.startsWith('place/')) {
+    if (payload.length) addPlace(id.slice(6));  // empty = moved to the saved file, so keep the dot
+    return;
+  }
   if (id === me) return;  // own dot is drawn straight from the GPS
   if (!payload.length) return drop(id);
   const p = parse(payload.toString());
@@ -79,12 +88,28 @@ function parse(text) {
   } catch { return null; }
 }
 
+// Draws a visited place. Returns true if it is valid and was not on the map yet.
+function addPlace(key) {
+  if (places.has(key) || !/^-?\d{1,2}\.\d{4},-?\d{1,3}\.\d{4}$/.test(key) || !parse(`[${key}]`)) return false;
+  places.add(key);
+  L.circleMarker(key.split(',').map(Number), {renderer: canvas, pane: 'visited', interactive: false,
+    radius: 4, stroke: false, fillColor: '#7a3fb0', fillOpacity: .75}).addTo(map);
+  render();
+  return true;
+}
+
+// Retained, so the broker shows it to newcomers until save.mjs has stored it. QoS 1 survives reconnects.
+function visit() {
+  const key = pos.map(n => n.toFixed(4)).join();  // about 10 m
+  if (addPlace(key)) client.publish(ROOM + 'place/' + key, '1', {qos: 1, retain: true});
+}
+
 function place(id, p) {
   let x = people.get(id);
   if (!x) {
     if (people.size >= MAX_PEOPLE && id !== me) return;
     const mine = id === me;
-    x = {dot: L.circleMarker(p, {radius: 9, color: '#fff', weight: 3, fillOpacity: 1,
+    x = {dot: L.circleMarker(p, {radius: 6, color: '#fff', weight: 2, fillOpacity: 1,
       fillColor: mine ? '#e63973' : '#2457d6'}).bindTooltip(mine ? 'You' : 'Visitor').addTo(map)};
     people.set(id, x);
   }
@@ -112,6 +137,7 @@ function start() {
     pos = [+g.coords.latitude.toFixed(5), +g.coords.longitude.toFixed(5)];
     problem = '';
     place(me, pos);
+    visit();
     if (first) map.setView(pos, 13);
     send();
   }, e => {
@@ -132,12 +158,13 @@ function stop() {
   drop(me);
 }
 
+// The key changed when places became permanent, so people who agreed to live-only sharing are asked again.
 // Only a "yes" is stored. After a "no" there is nothing saved, so the next visit asks again.
 function remember(yes) {
-  try { yes ? localStorage.setItem('share', 'yes') : localStorage.removeItem('share'); } catch {}
+  try { yes ? localStorage.setItem('share-forever', 'yes') : localStorage.removeItem('share-forever'); } catch {}
 }
 function remembered() {
-  try { return localStorage.getItem('share') === 'yes'; } catch { return false; }
+  try { return localStorage.getItem('share-forever') === 'yes'; } catch { return false; }
 }
 
 function ask(why = '') { $('why').textContent = why; if (!$('ask').open) $('ask').showModal(); }
@@ -146,7 +173,7 @@ function render() {
   const n = people.size;
   $('status').textContent = !client.connected ? 'Connecting…'
     : problem || (watch !== null && !pos ? 'Looking for your position…'
-    : `${n} ${n === 1 ? 'person' : 'people'} on the map`);
+    : `${n} here now, ${places.size} ${places.size === 1 ? 'place' : 'places'} visited`);
   $('toggle').textContent = watch !== null ? 'Stop sharing' : 'Share my location';
 }
 
@@ -160,6 +187,8 @@ setInterval(() => {
   send();
   for (const [id, x] of people) if (Date.now() - x.seen > EXPIRE) drop(id);
 }, BEAT);
+
+fetch(SAVED).then(r => r.ok ? r.text() : '').then(t => t.split('\n').forEach(addPlace)).catch(() => {});
 
 remembered() ? start() : ask();
 render();
