@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,sans-serif;color:#14213d}
+#map{position:fixed;inset:0}
+#bar{position:fixed;z-index:1000;left:12px;right:12px;bottom:28px;margin:auto;width:fit-content;max-width:calc(100% - 24px);display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;justify-content:center;background:#fff;padding:8px 8px 8px 16px;border-radius:14px;box-shadow:0 2px 14px #0004}
+button{font:inherit;font-weight:600;min-height:44px;padding:0 18px;border-radius:10px;border:1px solid #14213d;background:#fff;color:#14213d;cursor:pointer}
+button.go{background:#14213d;color:#fff}
+button:focus-visible{outline:3px solid #e63973;outline-offset:2px}
+dialog{border:0;border-radius:16px;padding:24px;width:min(430px,calc(100% - 32px));color:inherit;box-shadow:0 8px 40px #0006}
+dialog::backdrop{background:#14213d99}
+h1{font-size:24px;line-height:1.2;margin:0 0 10px}
+dialog p{margin:0 0 12px}
+#why:empty{display:none}#why{color:#b3123f;font-weight:600}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:18px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="bar"><span id="status" role="status">Connecting…</span><button id="toggle">Share my location</button></div>
+
+<dialog id="ask" aria-labelledby="t">
+  <h1 id="t">Show your live location to everyone?</h1>
+  <p id="why" role="alert"></p>
+  <p>If you accept, your <b>exact position</b> appears on this map and updates while the page is open. <b>Anyone on the internet can see it</b>, and could record it. No name is attached.</p>
+  <p>You can stop at any time. If you accept, sharing starts again on your next visit until you stop it. If you decline, you can still look at the map.</p>
+  <p><small>Positions are sent through a public message service (HiveMQ).</small></p>
+  <div class="row"><button id="no">Decline</button><button id="yes" class="go">Accept</button></div>
+</dialog>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin></script>
+<script src="https://unpkg.com/mqtt@5.18.1/dist/mqtt.min.js" integrity="sha384-gf4djWDygxMaQPbjYqXMQ5debULwSwvKASjpxbwePfeJXOWp/h4naSWT4LEX5FwM" crossorigin></script>
+<script>
+// ponytail: public broker with no SLA or auth, so anyone can post fake dots.
+// Move to an own backend if reliability or trust matters.
+const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+const ROOM = 'live-map-7c1e5b0a4f/';
+const BEAT = 10_000;    // re-send interval, so newcomers see everyone
+const EXPIRE = 90_000;  // browsers slow background tabs to about one timer a minute
+const MAX_PEOPLE = 2000;
+
+const $ = id => document.getElementById(id);
+const me = crypto.randomUUID();  // new on every load, so visits cannot be linked
+const people = new Map();        // id -> {dot, seen}
+let watch = null, pos = null, problem = '';
+
+const map = L.map('map', {worldCopyJump: true}).setView([30, 10], 2);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+}).addTo(map);
+
+const client = mqtt.connect(BROKER, {
+  queueQoSZero: false,
+  will: {topic: ROOM + me, payload: '', qos: 0, retain: false}  // removes our dot if we vanish
+});
+client.on('connect', () => { client.subscribe(ROOM + '+'); send(); render(); });
+client.on('close', render);
+client.on('message', (topic, payload) => {
+  const id = topic.slice(ROOM.length);
+  if (id === me) return;  // own dot is drawn straight from the GPS
+  if (!payload.length) return drop(id);
+  const p = parse(payload.toString());
+  if (p) place(id, p);
+});
+
+// Messages come from strangers: accept only a [lat, lng] pair within range.
+function parse(text) {
+  try {
+    const p = JSON.parse(text);
+    return Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)
+      && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180 ? p : null;
+  } catch { return null; }
+}
+
+function place(id, p) {
+  let x = people.get(id);
+  if (!x) {
+    if (people.size >= MAX_PEOPLE && id !== me) return;
+    const mine = id === me;
+    x = {dot: L.circleMarker(p, {radius: 9, color: '#fff', weight: 3, fillOpacity: 1,
+      fillColor: mine ? '#e63973' : '#2457d6'}).bindTooltip(mine ? 'You' : 'Visitor').addTo(map)};
+    people.set(id, x);
+  }
+  x.dot.setLatLng(p);
+  x.seen = Date.now();
+  render();
+}
+
+function drop(id) {
+  people.get(id)?.dot.remove();
+  people.delete(id);
+  render();
+}
+
+function send() {
+  if (pos && client.connected) client.publish(ROOM + me, JSON.stringify(pos));
+}
+
+function start() {
+  if (watch !== null) return;
+  problem = '';
+  if (!navigator.geolocation) { problem = 'This browser has no location support'; return render(); }
+  watch = navigator.geolocation.watchPosition(g => {
+    const first = !pos;
+    pos = [+g.coords.latitude.toFixed(5), +g.coords.longitude.toFixed(5)];
+    problem = '';
+    place(me, pos);
+    if (first) map.setView(pos, 13);
+    send();
+  }, e => {
+    if (e.code === e.PERMISSION_DENIED) {
+      stop();
+      ask('Your browser is blocking location for this site. Allow it in the site settings, then accept again.');
+    } else { problem = 'Looking for your position…'; render(); }
+  }, {enableHighAccuracy: true});
+  render();
+}
+
+function stop() {
+  if (watch !== null) navigator.geolocation.clearWatch(watch);
+  watch = pos = null;
+  problem = '';
+  remember(false);
+  if (client.connected) client.publish(ROOM + me, '');
+  drop(me);
+}
+
+// Only a "yes" is stored. After a "no" there is nothing saved, so the next visit asks again.
+function remember(yes) {
+  try { yes ? localStorage.setItem('share', 'yes') : localStorage.removeItem('share'); } catch {}
+}
+function remembered() {
+  try { return localStorage.getItem('share') === 'yes'; } catch { return false; }
+}
+
+function ask(why = '') { $('why').textContent = why; if (!$('ask').open) $('ask').showModal(); }
+
+function render() {
+  const n = people.size;
+  $('status').textContent = !client.connected ? 'Connecting…'
+    : problem || (watch !== null && !pos ? 'Looking for your position…'
+    : `${n} ${n === 1 ? 'person' : 'people'} on the map`);
+  $('toggle').textContent = watch !== null ? 'Stop sharing' : 'Share my location';
+}
+
+$('yes').onclick = () => { $('ask').close(); remember(true); start(); };
+$('no').onclick = () => $('ask').close();
+$('toggle').onclick = () => watch !== null ? stop() : ask();
+addEventListener('pagehide', () => { if (client.connected) client.publish(ROOM + me, ''); });
+
+setInterval(() => {
+  if (pos) place(me, pos);
+  send();
+  for (const [id, x] of people) if (Date.now() - x.seen > EXPIRE) drop(id);
+}, BEAT);
+
+remembered() ? start() : ask();
+render();
+</script>
+</body>
+</html>
